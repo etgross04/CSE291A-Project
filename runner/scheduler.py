@@ -37,6 +37,11 @@ Policy interface (Phase 2 plugs in here; the runner and logging do not change):
     order_ready(ready, sched)      -> list[Request]      order in which ready requests are placed
     place_request(req, free, sched) -> SlotState | None  free slot for this request (None = wait)
     on_request_done(req, result, sched), on_task_done(task_id, sched)   bookkeeping hooks
+    on_submit(req, sched)          a task submitted its next request (its tool call, if any, is over)
+    on_place(req, slot, sched)     a request was placed on a slot (just before it starts)
+    after_pump(sched)              end of every dispatch round (e.g. break a reservation deadlock)
+Scheduler helpers for policies: set_reservation(task_id, tokens), release_task_kv(task_id, ...).
+Phase 2 policies live in runner/policies.py.
 
 Baseline: FifoPolicy("pinned") reserves a slot per task (KV retained across tool delays, so at most K
 tasks are active). FifoPolicy("any") reserves no slot (a request takes the free slot holding its own
@@ -89,6 +94,7 @@ class SlotState:
     last_task: str | None = None   # whose context is in this slot's KV
     kv_tokens: int = 0             # runner-tracked tokens in this slot's KV (from tokens_cached)
     started: asyncio.Event | None = field(default=None, repr=False)  # set when the placed request starts
+    erased: asyncio.Event | None = field(default=None, repr=False)   # set when a pending erase finishes
 
 
 class Policy:
@@ -116,6 +122,15 @@ class Policy:
         pass
 
     def on_task_done(self, task_id: str, sched: "Scheduler") -> None:
+        pass
+
+    def on_submit(self, req: Request, sched: "Scheduler") -> None:
+        pass
+
+    def on_place(self, req: Request, slot: SlotState, sched: "Scheduler") -> None:
+        pass
+
+    def after_pump(self, sched: "Scheduler") -> None:
         pass
 
     def describe(self) -> dict:
@@ -180,6 +195,33 @@ class Scheduler:
     def _release(self, task_id: str) -> None:
         self.kv_reserved -= self.task_res.pop(task_id, 0)
 
+    def set_reservation(self, task_id: str, tokens: int) -> None:
+        """Change an admitted task's pool reservation (Phase 2: reservations that follow usage)."""
+        if task_id not in self.task_res:
+            raise RuntimeError(f"{task_id} holds no reservation")
+        self.kv_reserved += tokens - self.task_res[task_id]
+        self.task_res[task_id] = tokens
+        if self.kv_budget is not None and self.kv_reserved > self.kv_budget:
+            raise RuntimeError(f"reservation of {task_id} pushed the pool over budget ({self.kv_reserved})")
+        self.max_kv_reserved = max(self.max_kv_reserved, self.kv_reserved)
+
+    def release_task_kv(self, task_id: str, *, unpin: bool, then=None) -> bool:
+        """Free the KV of a task that is between requests: erase every idle slot holding its context,
+        optionally give up its slot, and call `then()` once the KV is really gone (e.g. to shrink its
+        reservation). Returns False (nothing done) if the task has a request placed or running."""
+        if task_id not in self.task_slot:
+            return False
+        if any(s.busy and not s.erasing and s.last_task == task_id for s in self.slots):
+            return False
+        slot = self.task_slot[task_id]
+        if unpin and slot is not None:
+            self.slots[slot].owner = None
+            self.task_slot[task_id] = None
+        idle, wait = self._copies_of(task_id, exclude=None)
+        self._mark_erasing(idle)
+        self._spawn(self._clear_then(idle, wait, then or (lambda: None)))
+        return True
+
     # ---- task lifecycle (called by agents) ----
     async def admit(self, task: dict) -> tuple[int | None, float]:
         """Wait until the policy admits this task. Returns (reserved slot or None, admission wait seconds)."""
@@ -213,6 +255,8 @@ class Scheduler:
             raise RuntimeError(f"{task_id} submitted a request without being admitted")
         req = Request(task_id, step, prompt_ids, n_predict, self.task_slot[task_id], time.monotonic(),
                       self._next_seq(), asyncio.get_running_loop().create_future())
+        self.policy.on_submit(req, self)
+        req.pinned_slot = self.task_slot[task_id]  # on_submit may have changed the task's slot
         self.ready.append(req)
         self._pump()
         res = await req.future
@@ -258,6 +302,7 @@ class Scheduler:
             if s.busy:
                 raise RuntimeError(f"policy placed {req.task_id} on busy slot {s.id}")
             self.ready.remove(req)
+            self.policy.on_place(req, s, self)
             s.busy, req.slot = True, s.id
             req.cache_expected = min(s.kv_tokens, len(req.prompt_ids) - 1) \
                 if self.cache_prompt and s.last_task == req.task_id else 0
@@ -266,6 +311,7 @@ class Scheduler:
             s.started = asyncio.Event()
             self._spawn(self._run(req, s, idle, wait))
         self.max_inflight = max(self.max_inflight, sum(s.busy and not s.erasing for s in self.slots))
+        self.policy.after_pump(self)
         self.policy_overhead_s += time.perf_counter() - t0
 
     def _copies_of(self, task_id: str, exclude: SlotState | None
@@ -278,15 +324,19 @@ class Scheduler:
                 continue
             if not o.busy:
                 idle.append(o)
-            elif not o.erasing and o.started is not None and not o.started.is_set():
+            elif o.erasing:
+                if o.erased is not None and not o.erased.is_set():
+                    wait.append(o.erased)  # an erase is already under way: wait until the KV is gone
+            elif o.started is not None and not o.started.is_set():
                 wait.append(o.started)
-            # busy and started: that request is overwriting it; erasing: already being cleared
+            # busy and started: that request is overwriting it
         return idle, wait
 
     @staticmethod
     def _mark_erasing(slots: list[SlotState]) -> None:
         for o in slots:
             o.busy = o.erasing = True
+            o.erased = asyncio.Event()
 
     async def _erase(self, slots: list[SlotState]) -> None:
         for o in slots:
@@ -299,6 +349,8 @@ class Scheduler:
             self.erase_count += 1
             self.erase_s += time.monotonic() - t0
             o.busy = o.erasing = False
+            if o.erased is not None:
+                o.erased.set()
 
     async def _clear(self, idle: list[SlotState], wait: list[asyncio.Event]) -> None:
         if idle:
@@ -351,7 +403,7 @@ class Scheduler:
         }
 
     def stats(self) -> dict:
-        return {"policy": self.policy.describe(), "k": self.k, "kv_budget": self.kv_budget,
+        return {"policy": self.policy.describe(), "policy_stats": getattr(self.policy, "stats", {}), "k": self.k, "kv_budget": self.kv_budget,
                 "max_inflight": self.max_inflight, "max_kv_reserved": self.max_kv_reserved,
                 "policy_overhead_s": self.policy_overhead_s, "erase_count": self.erase_count,
                 "erase_s": self.erase_s, "erase_failures": self.erase_failures}

@@ -1,0 +1,21 @@
+name: PE1
+purpose: >-
+  Phase 2 evaluation on held-out EVAL seeds (2000, 2001), part 1. Every config uses the best fixed K per
+  workload chosen on dev seed 1000 in E2 (results/summaries/E2/best_k.json; trace_agentic_heavy uses
+  trace_agentic's K, same tasks). Configs: FIFO pinned (Phase 1 baseline), FIFO any (fixed cache policy:
+  never retain across tool calls), P2 (idle-KV release with TTL). The same tasks run under every config
+  of a workload. Two Poisson arrival rates of the agentic mix test changing load.
+base: {pool: 65536, ttl_beta: 8, headroom: 32768}
+workloads:
+  - {name: chat, run: {k: 16, tasks: 96}}
+  - {name: long_context, run: {k: 1, tasks: 24}}
+  - {name: agentic, run: {k: 8, tasks: 48}}
+  - {name: blend, run: {k: 4, tasks: 48}}
+  - {name: trace_agentic, run: {k: 2, tasks: 40}}
+  - {name: trace_agentic_heavy, run: {k: 2, tasks: 40}}
+  - {name: agentic_poisson_lo, from: agentic, set: {arrival: {type: poisson, rate_per_s: 0.1}}, run: {k: 8, tasks: 48}}
+  - {name: agentic_poisson_hi, from: agentic, set: {arrival: {type: poisson, rate_per_s: 0.25}}, run: {k: 8, tasks: 48}}
+seeds: [2000, 2001]
+grid: {policy: [fifo, p2], slot_mode: [pinned, any]}
+exclude: [{policy: p2, slot_mode: any}]
+reps: 1

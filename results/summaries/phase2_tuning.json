@@ -1,0 +1,123 @@
+{
+ "rule": "Pick the Phase 2 knobs from the DEV-seed tuning sweeps (PT1, PT2) and write them into the EVAL sweeps\n(PE1, PE2) before those run. The rule is fixed in advance (decision 2026-12-09) so the choice is not\nmade after looking at eval results:\n\n    ttl_beta (P2/P12): among configs whose runs are all valid with no failed task, maximize the geometric\n                       mean of tasks/min over the PT1 workloads; within 2% of the best, the lower\n                       geometric-mean p95 wins.\n    headroom (P1/P12): same rule over PT2; within 2%, the LARGER headroom wins (safer against overflow).",
+ "ttl_beta": {
+  "chosen": 8,
+  "table": {
+   "2": {
+    "ok": true,
+    "runs": 2,
+    "tpm_gmean": 3.945689370632866,
+    "p95_gmean": 253.80668405394317,
+    "by_workload": {
+     "agentic_s1000": {
+      "tpm": 6.063949399711189,
+      "p95": 184.450549999989,
+      "failed": 0
+     },
+     "trace_agentic_heavy_s1000": {
+      "tpm": 2.5673803627495095,
+      "p95": 349.2417499999974,
+      "failed": 0
+     }
+    }
+   },
+   "8": {
+    "ok": true,
+    "runs": 2,
+    "tpm_gmean": 4.9412383957696395,
+    "p95_gmean": 199.79391606333007,
+    "by_workload": {
+     "agentic_s1000": {
+      "tpm": 10.193535599508127,
+      "p95": 109.78394999998999,
+      "failed": 0
+     },
+     "trace_agentic_heavy_s1000": {
+      "tpm": 2.3952275091879076,
+      "p95": 363.60149999999703,
+      "failed": 0
+     }
+    }
+   },
+   "32": {
+    "ok": true,
+    "runs": 2,
+    "tpm_gmean": 3.9671642651006986,
+    "p95_gmean": 213.64404791522944,
+    "by_workload": {
+     "agentic_s1000": {
+      "tpm": 8.965817819562885,
+      "p95": 97.18390000001018,
+      "failed": 0
+     },
+     "trace_agentic_heavy_s1000": {
+      "tpm": 1.7553772141066397,
+      "p95": 469.66400000000067,
+      "failed": 0
+     }
+    }
+   }
+  },
+  "excluded": []
+ },
+ "headroom": {
+  "chosen": 32768,
+  "table": {
+   "1024": {
+    "ok": true,
+    "runs": 2,
+    "tpm_gmean": 5.315314409277828,
+    "p95_gmean": 211.0546317421211,
+    "by_workload": {
+     "trace_agentic_s1000": {
+      "tpm": 3.031578947368421,
+      "p95": 361.8902499999945,
+      "failed": 0
+     },
+     "agentic_s1000": {
+      "tpm": 9.319423231250935,
+      "p95": 123.08720000000831,
+      "failed": 0
+     }
+    }
+   },
+   "16384": {
+    "ok": true,
+    "runs": 2,
+    "tpm_gmean": 5.598212783877981,
+    "p95_gmean": 204.04025378014362,
+    "by_workload": {
+     "trace_agentic_s1000": {
+      "tpm": 3.5104484597907564,
+      "p95": 333.7850500000073,
+      "failed": 0
+     },
+     "agentic_s1000": {
+      "tpm": 8.927630396101273,
+      "p95": 124.72825000000593,
+      "failed": 0
+     }
+    }
+   },
+   "32768": {
+    "ok": true,
+    "runs": 2,
+    "tpm_gmean": 6.597722520220045,
+    "p95_gmean": 167.03699260667537,
+    "by_workload": {
+     "trace_agentic_s1000": {
+      "tpm": 4.111161231749547,
+      "p95": 261.57330000000144,
+      "failed": 0
+     },
+     "agentic_s1000": {
+      "tpm": 10.588235294117647,
+      "p95": 106.66744999998988,
+      "failed": 0
+     }
+    }
+   }
+  },
+  "excluded": []
+ }
+}

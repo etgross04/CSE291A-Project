@@ -1,0 +1,9 @@
+name: PT1
+purpose: Tune P2's TTL multiple (ttl_beta) on DEV seed 1000 only. TTL = ttl_beta x recompute time of the task's KV (E1 prefill rate). Picks the beta used in the eval runs (PE1/PE2).
+base: {pool: 65536, policy: p2}
+workloads:
+  - {name: agentic, run: {k: 8, tasks: 24}}
+  - {name: trace_agentic_heavy, run: {k: 2, tasks: 16}}
+seeds: [1000]
+grid: {ttl_beta: [2, 8, 32]}   # 0.5 dropped after the 2026-12-09 pilot: beta=2 already released 79/102 tool calls on agentic
+reps: 1

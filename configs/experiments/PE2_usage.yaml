@@ -1,0 +1,18 @@
+name: PE2
+purpose: >-
+  Phase 2 evaluation on EVAL seeds (2000, 2001), part 2: usage-based admission. P1 and P1+P2 (p12) run
+  with K=16 slots so that memory, not a fixed K, bounds concurrency; compared against the PE1 configs
+  (FIFO at the tuned best K) on the same tasks.
+base: {pool: 65536, ttl_beta: 8, headroom: 32768}
+workloads:
+  - {name: chat, run: {tasks: 96}}
+  - {name: long_context, run: {tasks: 24}}
+  - {name: agentic, run: {tasks: 48}}
+  - {name: blend, run: {tasks: 48}}
+  - {name: trace_agentic, run: {tasks: 40}}
+  - {name: trace_agentic_heavy, run: {tasks: 40}}
+  - {name: agentic_poisson_lo, from: agentic, set: {arrival: {type: poisson, rate_per_s: 0.1}}, run: {tasks: 48}}
+  - {name: agentic_poisson_hi, from: agentic, set: {arrival: {type: poisson, rate_per_s: 0.25}}, run: {tasks: 48}}
+seeds: [2000, 2001]
+grid: {policy: [p1, p12], k: [16]}
+reps: 1

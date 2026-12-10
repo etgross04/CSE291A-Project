@@ -34,9 +34,15 @@ from pathlib import Path
 
 from runner.agent import run_closed, run_open
 from runner.client import LlamaClient
+from runner.policies import MemoryAwarePolicy
 from runner.scheduler import FifoPolicy, Scheduler
 
-POLICIES = {"fifo": lambda cfg: FifoPolicy(cfg.slot_mode)}  # Phase 2 policies register here
+POLICIES = {
+    "fifo": lambda cfg: FifoPolicy(cfg.slot_mode),                                          # baseline
+    "p1": lambda cfg: MemoryAwarePolicy(usage=True, ttl_beta=None, headroom=cfg.headroom),  # usage reservation
+    "p2": lambda cfg: MemoryAwarePolicy(usage=False, ttl_beta=cfg.ttl_beta),                # idle-KV release
+    "p12": lambda cfg: MemoryAwarePolicy(usage=True, ttl_beta=cfg.ttl_beta, headroom=cfg.headroom),
+}
 
 
 @dataclass
@@ -60,6 +66,9 @@ class RunConfig:
     cache_prompt: bool = True        # False: every request recomputes its whole prompt
     erase_finished: bool | None = None  # None: erase finished/stale copies iff -kvu (shared pool)
     admission_gate: bool = True      # False (-kvu only): no pool reservation; admission bounded by K only
+    # Phase 2 policy knobs (runner/policies.py); tuned on dev seeds only
+    ttl_beta: float = 2.0            # p2/p12: TTL = ttl_beta * (task KV tokens) / prefill rate
+    headroom: int = 1024             # p1/p12: pool tokens kept free when admitting a new task
 
     @property
     def ctx_size(self) -> int:
@@ -75,7 +84,12 @@ class RunConfig:
 
     def default_dir(self, results_dir: Path) -> Path:
         kv = "kvu" if self.kv_unified else "split"
-        name = f"{self.policy}-{self.slot_mode}_K{self.k}_c{self.ctx_size}_{kv}"
+        mode = self.slot_mode if self.policy == "fifo" else "dyn" if self.policy in ("p2", "p12") else "pinned"
+        name = f"{self.policy}-{mode}_K{self.k}_c{self.ctx_size}_{kv}"
+        if self.policy in ("p2", "p12"):
+            name += f"_ttl{self.ttl_beta:g}"
+        if self.policy in ("p1", "p12"):
+            name += f"_h{self.headroom}"
         if self.agents:
             name += f"_a{self.agents}"
         if self.tasks:
@@ -259,12 +273,15 @@ def main() -> None:
     ap.add_argument("--no-cache-prompt", action="store_true", help="E5: send cache_prompt=false")
     ap.add_argument("--keep-finished", action="store_true", help="E5: do not erase finished tasks' slots")
     ap.add_argument("--no-gate", action="store_true", help="E6: no pool reservation at admission (-kvu only)")
+    ap.add_argument("--ttl-beta", type=float, default=2.0, help="p2/p12 TTL multiple of recompute time")
+    ap.add_argument("--headroom", type=int, default=1024, help="p1/p12 admission headroom (tokens)")
     ap.add_argument("--out", help="run directory (default <results_dir>/runs/<workload>/<config>/rep<N>)")
     a = ap.parse_args()
     cfg = RunConfig(workload=a.workload, k=a.k, slot_mode=a.mode, policy=a.policy, pool=a.pool,
                     kv_unified=not a.static_split, agents=a.agents, tasks=a.tasks, deadline_s=a.deadline,
                     rep=a.rep, tag=a.tag, warmup=not a.no_warmup, cache_prompt=not a.no_cache_prompt,
-                    erase_finished=False if a.keep_finished else None, admission_gate=not a.no_gate)
+                    erase_finished=False if a.keep_finished else None, admission_gate=not a.no_gate,
+                    ttl_beta=a.ttl_beta, headroom=a.headroom)
     run_dir = run_one(cfg, Path(a.out) if a.out else None)
     from analysis.checks import check_run, print_report
     print_report(check_run(run_dir))

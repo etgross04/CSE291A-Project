@@ -1,0 +1,13 @@
+name: PT2
+purpose: >-
+  Tune P1's admission headroom H (tokens kept free when admitting a new task) on DEV seed 1000 only, with P1
+  alone at K=16. A large H caps how full the shared pool gets, trading admitted concurrency against the
+  idle-KV slowdown measured in E7 (pilot 2026-12-09: H=1024 filled the pool to 65.3k used tokens and ran
+  slower than FIFO). Picks the H used in the eval runs (PE2).
+base: {pool: 65536, policy: p1, k: 16}
+workloads:
+  - {name: trace_agentic, run: {tasks: 24}}
+  - {name: agentic, run: {tasks: 24}}
+seeds: [1000]
+grid: {headroom: [1024, 16384, 32768]}
+reps: 1
