@@ -48,7 +48,8 @@ DECODE_MIN_TOKENS = 32
 STEADY_MIN_FRAC = 0.25
 BEST_K_TIE = 0.02
 CONFIG_KEYS = ["workload", "policy", "slot_mode", "k", "ctx_size", "kv_unified", "agents", "tasks",
-               "cache_prompt", "erase", "admission_gate"]
+               "cache_prompt", "erase", "admission_gate", "ttl_beta", "headroom"]
+PHASE2_POLICIES = ("p1", "p2", "p12")
 
 
 def _pct(xs, q):
@@ -88,6 +89,12 @@ def run_metrics(run_dir: Path | str, checks: list[dict] | None = None) -> dict:
         m["admission_gate"] = True
     if m["cache_prompt"] is None:
         m["cache_prompt"] = True
+    if m["policy"] not in PHASE2_POLICIES:  # knobs only mean something for the Phase 2 policies
+        m["ttl_beta"] = m["headroom"] = None
+    elif m["policy"] == "p1":
+        m["ttl_beta"] = None
+    elif m["policy"] == "p2":
+        m["headroom"] = None
 
     t0, t1 = man.get("t0_monotonic"), man.get("t1_monotonic")
     dur = man.get("duration_s") or ((t1 - t0) if t0 is not None and t1 is not None else None)
@@ -159,8 +166,28 @@ def run_metrics(run_dir: Path | str, checks: list[dict] | None = None) -> dict:
              admission_queue_mean=_mean([s["waiting"] for s in sc]),
              ready_queue_mean=_mean([s["ready"] for s in sc]))
 
+    # --- fairness: completion time of the largest tasks (top quartile by declared peak context)
+    peaks = {}
+    wl_file = man.get("workload", {}).get("file")
+    if wl_file and Path(wl_file).exists():
+        for line in Path(wl_file).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                t = json.loads(line)
+                peaks[t["task_id"]] = t["peak_ctx_tokens"]
+    sized = sorted((peaks[t["task_id"]], t["completion_t"] - t["arrival_t"]) for t in ok if t["task_id"] in peaks)
+    if len(sized) >= 8:
+        q = len(sized) // 4
+        small, large = [c for _, c in sized[:q]], [c for _, c in sized[-q:]]
+        m.update(large_task_mean_s=_mean(large), small_task_mean_s=_mean(small),
+                 large_small_ratio=_mean(large) / _mean(small) if _mean(small) else None)
+    else:
+        m.update(large_task_mean_s=None, small_task_mean_s=None, large_small_ratio=None)
+
     # --- overhead and server-side events
     st = man.get("scheduler", {})
+    pst = (st.get("policy") or {}).get("stats") or {}
+    m.update(ttl_releases=pst.get("ttl_releases"), ttl_set=pst.get("ttl_set"), evictions=pst.get("evictions"),
+             growth_blocked_requests=pst.get("growth_blocked_requests"))
     m.update(policy_overhead_s=st.get("policy_overhead_s"), erase_count=st.get("erase_count"),
              erase_s=st.get("erase_s"), max_inflight=st.get("max_inflight"),
              server_purges=man.get("server_log", {}).get("purging_slot"),

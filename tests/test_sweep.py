@@ -37,7 +37,7 @@ def test_every_experiment_expands_to_unique_run_dirs(path, pilot):
     assert runs
     dirs = [r["cfg"].default_dir(Path("R")) for r in runs]
     assert len(set(dirs)) == len(dirs)
-    if pilot:
+    if pilot and load_experiment(path).get("pilot"):  # Phase 2 sweeps (P*) were piloted by hand, no pilot block
         assert len(runs) <= 8 and len(runs) < len(expand(load_experiment(path), False, fake_wl_info))
 
 
