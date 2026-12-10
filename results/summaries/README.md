@@ -13,3 +13,14 @@ Derived from the raw run logs by `analysis/metrics.py`. The raw run directories 
 `run_dir` columns are paths on the measurement machine (`C:\llm\results\runs\...`).
 
 Regenerate: `python -m analysis.metrics E<n>` writes `results/E<n>/`; copy the files here.
+
+# Phase 2 result tables
+
+| File | Contents |
+|---|---|
+| `phase2_tuning.json` | Dev-seed tuning (PT1: P2's `ttl_beta`; PT2: P1's `headroom`), the fixed selection rule, and the chosen values (β = 8, H = 32768). |
+| `phase2/runs.csv` | One row per eval run (PE1 + PE2, seeds 2000/2001, 80 runs): config, validity, every metric above plus fairness (large/small task ratio) and policy stats (TTL releases, evictions, growth-blocked requests). |
+| `phase2/compare.csv` | One row per workload x config: mean over eval seeds, and the per-seed ratio to FIFO at the best fixed K (mean, min, max). |
+| `phase2/exclusions.csv` | Excluded or missing runs (empty: all 80 runs were valid). |
+
+Regenerate: `python -m analysis.phase2` (writes these files directly, plus the report table and figures).
