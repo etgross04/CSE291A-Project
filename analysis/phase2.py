@@ -91,8 +91,19 @@ def compare(rows: list[dict]) -> list[dict]:
     return out
 
 
-def latex_table(cmp: list[dict], path: Path) -> None:
+def latex_table(cmp: list[dict], path: Path, done_col: bool = True) -> None:
+    """Writes `path` (all workloads) and `<stem>_a`/`<stem>_b` (first/second half of the workloads, without
+    the Done column), which the report sets side by side in one full-width table."""
     f = lambda v, d=1: "--" if v is None else f"{v:.{d}f}"  # noqa: E731
+    wls = list(dict.fromkeys(r["workload"] for r in cmp))
+    half = (len(wls) + 1) // 2
+    if path.stem.endswith(("_a", "_b")) is False and len(wls) > 1:
+        latex_table([r for r in cmp if r["workload"] in wls[:half]], path.with_name(path.stem + "_a.tex"), False)
+        latex_table([r for r in cmp if r["workload"] in wls[half:]], path.with_name(path.stem + "_b.tex"), False)
+        a, b = (path.with_name(path.stem + s).read_text(encoding="utf-8").splitlines() for s in ("_a.tex", "_b.tex"))
+        if len(a) == len(b):  # same number of configs per workload: pair the halves row by row
+            ab = [x if x == r"\midrule" and y == x else x.removesuffix(r" \\") + " && " + y for x, y in zip(a, b)]
+            path.with_name(path.stem + "_ab.tex").write_text("\n".join(ab) + "\n", encoding="utf-8")
     lines = []
     last = None
     for r in cmp:
@@ -103,7 +114,7 @@ def latex_table(cmp: list[dict], path: Path) -> None:
         last = r["workload"]
         done = f"{f(r['tasks_ok'], 0)}/{f(r['tasks_planned'], 0)}"
         rel = "" if r["config_tex"] == "FIFO best-$K$" else f" ({f(r['tasks_per_min_rel'], 2)}$\\times$)"
-        lines.append(f"{wl if first else ''} & {r['config_tex']} & {done} & {f(r['tasks_per_min'])}{rel} & "
+        lines.append(f"{wl if first else ''} & {r['config_tex']} & " + (f"{done} & " if done_col else "") + f"{f(r['tasks_per_min'])}{rel} & "
                      f"{f(r['task_p50_s'], 0)} & {f(r['task_p95_s'], 0)} & "
                      f"{f((r['kv_tracked_max'] or 0) / 1000)}/{f((r['kv_reserved_max'] or 0) / 1000)} \\\\")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -214,6 +225,90 @@ def fig_phase1(results_dir: Path, out: Path) -> None:
     save(fig, out, "phase1_findings")
 
 
+def fig_mechanism(rows: list[dict], out: Path) -> dict:
+    """Report Fig. 3: why the policies win or lose. (a) mean KV held vs reserved, FIFO best-K vs P1;
+    (b) per-run decode cost vs busy slots, with a least-squares fit decode ~ slots + KV held (returned);
+    (c, d) dev-seed tuning of beta (P2) and H (P1) from results/summaries/phase2_tuning.json."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    from analysis.plots import INK2, SLOTS, SURFACE, save, style
+
+    def wl_of(r):
+        return re.sub(r"_s\d+$", "", r["workload"])
+
+    style()
+    fig, axes = plt.subplots(1, 4, figsize=(7.0, 2.3), gridspec_kw={"width_ratios": [1.3, 1.2, 0.9, 0.9]})
+    # (a) reservation gap
+    ax = axes[0]
+    wls = ["agentic", "blend", "trace_agentic", "trace_agentic_heavy"]
+    cfgs = [("FIFO best-$K$", SLOTS[0], "FIFO best-K"), ("P1", SLOTS[3], "P1")]
+    for i, (c, col, lab) in enumerate(cfgs):
+        held, res = [], []
+        for w in wls:
+            rs = [r for r in rows if wl_of(r) == w and r["config"] == c and r["valid"]]
+            held.append(statistics.mean(r["kv_tracked_mean"] for r in rs) / 1000)
+            res.append(statistics.mean(r["kv_reserved_mean"] for r in rs) / 1000)
+        x = [j + (i - 0.5) * 0.38 for j in range(len(wls))]
+        ax.bar(x, res, width=0.36, color=SURFACE, edgecolor=col, lw=1.0, hatch="////", label=f"{lab} reserved")
+        ax.bar(x, held, width=0.36, color=col, edgecolor=SURFACE, lw=0.4, label=f"{lab} held")
+    ax.set_xticks(range(len(wls)))
+    ax.set_xticklabels([WL_LABEL[w].replace(" ", "\n") for w in wls])
+    ax.set(title="(a) KV reserved vs held (mean)", ylabel="k tokens")
+    ax.grid(axis="x", visible=False)
+    ax.legend(fontsize=5.5, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.12), handlelength=1.6, columnspacing=0.8)
+    ax.set_ylim(0, 60)
+    # (b) decode cost vs concurrency
+    ax = axes[1]
+    pts = [r for r in rows if r["valid"] and wl_of(r) != "chat" and r.get("decode_ms_per_tok_p50")]
+    X = np.array([[1.0, r["busy_slots_mean"], r["kv_tracked_mean"] / 1000] for r in pts])
+    y = np.array([r["decode_ms_per_tok_p50"] for r in pts])
+    coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+    r2 = 1 - ((y - X @ coef) ** 2).sum() / ((y - y.mean()) ** 2).sum()
+    for i, (c, plain) in enumerate(PLAIN.items()):
+        rs = [r for r in pts if r["config"] == c]
+        ax.scatter([r["busy_slots_mean"] for r in rs], [r["decode_ms_per_tok_p50"] for r in rs], s=9,
+                   color=SLOTS[i], label=plain, edgecolor=SURFACE, lw=0.3)
+    ax.set(title="(b) Decode cost vs concurrency", xlabel="mean busy slots", ylabel="decode ms/token (p50)")
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=5.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.12), handletextpad=0.1, columnspacing=0.6)
+    # (c, d) tuning
+    tune = json.loads((REPO / "results" / "summaries" / "phase2_tuning.json").read_text(encoding="utf-8"))
+    wl_col = {"agentic": SLOTS[5], "trace_agentic": SLOTS[6], "trace_agentic_heavy": SLOTS[7]}
+    for ax, key, title, xl in ((axes[2], "ttl_beta", r"(c) Tuning $\beta$ (P2, dev)", r"$\beta$"),
+                               (axes[3], "headroom", "(d) Tuning H (P1, dev)", "H (k tokens)")):
+        t = tune[key]["table"]
+        xs = sorted(t, key=float)
+        wl_names = list(t[xs[0]]["by_workload"])
+        for j, w in enumerate(wl_names):
+            xv = [float(v) / (1000 if key == "headroom" else 1) for v in xs]
+            ax.plot(xv, [t[v]["by_workload"][w]["tpm"] for v in xs], marker="o", ms=3, lw=1.2, color=wl_col[re.sub(r"_s\d+$", "", w)],
+                    label=WL_LABEL.get(re.sub(r"_s\d+$", "", w), w), markeredgecolor=SURFACE)
+        ch = float(tune[key]["chosen"]) / (1000 if key == "headroom" else 1)
+        ax.axvline(ch, color=INK2, lw=0.8, ls=":")
+        if key == "ttl_beta":
+            ax.set_xscale("log", base=2)
+            ax.set_xticks([2, 8, 32])
+            ax.set_xticklabels(["2", "8", "32"])
+            ax.minorticks_off()
+        ax.set(title=title, xlabel=xl, ylabel="tasks/min")
+        ax.set_ylim(bottom=0)
+        ax.legend(fontsize=5.5, loc="center right")
+    for a in axes:
+        a.title.set_fontsize(7.5)
+        a.xaxis.label.set_fontsize(6.5)
+        a.yaxis.label.set_fontsize(6.5)
+        a.tick_params(labelsize=6)
+    fig.tight_layout(w_pad=0.6)
+    fig.subplots_adjust(top=0.70)
+    save(fig, out, "phase2_mechanism")
+    fit = {"intercept_ms": coef[0], "ms_per_busy_slot": coef[1], "ms_per_1k_kv": coef[2], "r2": r2, "runs": len(pts)}
+    print("decode fit:", {k: round(float(v), 3) for k, v in fit.items()})
+    return fit
+
+
 def main() -> None:
     from runner.server import load_local
 
@@ -229,6 +324,8 @@ def main() -> None:
     write_csv(excl, sdir / "exclusions.csv")
     latex_table(cmp, REPO / "report" / "tables" / "phase2_main.tex")
     figures(cmp, REPO / "report" / "figures")
+    fit = fig_mechanism(rows, REPO / "report" / "figures")
+    (sdir / "decode_fit.json").write_text(json.dumps({k: float(v) for k, v in fit.items()}, indent=1), encoding="utf-8")
     n_valid = sum(r["valid"] for r in rows)
     print(f"{len(rows)} finished runs ({n_valid} valid), {len(excl)} excluded/missing -> {sdir}")
     for r in cmp:

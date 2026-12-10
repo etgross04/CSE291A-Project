@@ -1,6 +1,6 @@
 # CSE 291A Project: Memory-Aware Agent Edge Serving
 
-This project studies admission and scheduling of concurrent multi-step agent tasks on one 16 GB GPU running llama.cpp. All slots share a single KV-cache pool of 65,536 tokens, which serves as the memory budget. CSE 291A, Fall 2026, Option 1. Solo project by Ethan Gross.
+For my final project, I picked Option 1: Memory-Aware Agent Edge Serving. In this repo, I studied admission and scheduling of concurrent multi-step agent tasks on one 16 GB consumer GPU, an RTX 5070 Ti, running llama.cpp. All slots shared a single KV-cache pool of 65,536 tokens, which serves as the memory budget.
 
 - **Final report:** [`report/final_report.pdf`](report/final_report.pdf). **Phase 1 report:** [`report/phase1_report.pdf`](report/phase1_report.pdf).
 - **Baseline:** FIFO admission with a fixed number of slots K. Each task reserves its peak context at admission, and a finished task's slot is erased.
@@ -16,7 +16,7 @@ This project studies admission and scheduling of concurrent multi-step agent tas
 |---|---|
 | Runtime | llama.cpp `llama-server` b11721 (commit `ff5a23376`), Windows CUDA 13.4 prebuilt |
 | Model | Qwen3-8B GGUF Q4_K_M (rev `7c41481`), fp16 KV, flash attention, all layers on GPU |
-| Hardware | RTX 5070 Ti 16 GB, Ryzen 9 7900X, 32 GB RAM, Windows 11, driver 616.56 |
+| Hardware | RTX 5070 Ti 16 GB, Ryzen 9 7900X, 32 GB DDR5 RAM, Windows 11, driver 616.56 |
 | Server flags | [`configs/server_baseline.yaml`](configs/server_baseline.yaml): shared KV pool (`-kvu`), `-c 65536`, host prompt cache off |
 | Python | 3.12, versions pinned in [`requirements.txt`](requirements.txt) |
 
@@ -108,6 +108,6 @@ python -m runner.run --workload agentic_s2000 --policy p2 --k 8 --pool 65536 --t
 ## Results and logs
 
 - **In the repo:** [`results/summaries/`](results/summaries/) has one row per run (every metric, validity, config) and one row per config for E1–E7 and Phase 2. [`results/summaries/README.md`](results/summaries/README.md) describes the files.
-- **Not in the repo:** the raw run directories (per-request, per-task and system logs for all 263 runs, several hundred MB). They are available on request, and every summary table can be regenerated from them with the commands above.
+- **Raw measurements:** `cse291a_raw_logs.zip` (23 MB; 541 MB unpacked) on the [Releases page](https://github.com/etgross04/CSE291A-Project/releases). It holds every run directory (`requests.jsonl`, `tasks.jsonl`, `system.jsonl`, `manifest.json`, server logs, validity status) for all 263 runs, and the sweep logs. Unzip it, then point `results_dir` in `configs/local.yaml` at the folder: every summary table and figure can be regenerated from it with the commands above.
 - **Run paths:** `run_dir` columns are paths on the measurement machine.
 - **Lab notebook:** [`docs/notebook.md`](docs/notebook.md) records every decision, surprise, pilot result and exclusion, with dates.
