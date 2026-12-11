@@ -38,22 +38,22 @@
 \maketitle
 
 \begin{abstract}
-\noindent Agent workloads issue chains of tons of dependent model requests separated by tool calls, output, and each agent
-has to keep track and compress a growing context between steps. When we use a single 16\,GB consumer GPU, an RTX 5070 Ti, 
+\noindent Agent workloads issue chains of dependent model requests separated by tool calls, outputs, and each agent
+has to keep track of a growing context between steps. When we use a single 16\,GB consumer GPU, an RTX 5070 Ti, 
 running llama.cpp, the KV cache becomes the main bottleneck in memory. How it is held decides how much work the agent is 
 able to complete. In Phase~1 of this project, the measurement study (171 runs, 7 experiments, FIFO with fixed concurrency $K$) 
-found that completed work is limited by how the KV pool is held, not by compute power. When reserving each task's peak context, 
-it leaves $\approx$36\% of reserved memory unused and KV that idle agents keep during tool calls slows every active request 
-by up to 2.2$\times$ (decode) and 4.3$\times$ (prefill). I built two policies motivated by these bottlenecks:
+found that completed work is limited by how the KV pool is held, not by compute power. Reserving each task's peak context 
+leaves $\approx$36\% of reserved memory unused and KV that idle agents keep during tool calls slows every active request 
+by up to 2.2$\times$ (decode) and 4.3$\times$ (prefill). We built two policies motivated by these bottlenecks:
 \emph{Policy 1 (P1)}, usage-based admission that reserves what a task's current request needs and grows it step by step as demand increases,
-and \emph{Policy 2 (P2)}, idling KV release that frees an agent's slot and KV once its tool call outlives a time-to-live
+and \emph{Policy 2 (P2)}, idle-KV release that frees an agent's slot and KV once its tool call outlives a time-to-live
 derived from the cost of recomputing that context. Across 80 runs on held-out seeds, every policy beats FIFO with a fixed 
 never-retain cache policy on the agentic and trace mixes by 1.1--1.9$\times$, but against FIFO at the best fixed $K$ tuned per workload, 
-the gains are confined. On the trace mix with long-tailed tool calls, P2, P1 and P1+P2 complete 17--20\% more tasks per minute. Individually, 
-P2 cuts p95 latency by 21\% and P1 gains 13\% on a mix of short and long tasks. On the four workloads, the policies are
-within $\pm$7\% and on agentic mixes with short tool calls they lose 4--15\%. The reason for this is can be attributed to an unexpected 
-second effect we had not anticipated; on llama.cpp's shared pool, filling memory that peak reservations left unused slows
-every request, so freed memory is not free capacity.
+the gains are confined. On the trace mix with long-tailed tool calls, P2, P1 and P1+P2 complete 17--20\% more tasks per minute. On that mix, 
+P2 also cuts p95 latency by 21\% and P1 gains 13\% on a mix of short and long tasks (blend). On the four other workloads, the policies are
+within $\pm$7\% and on agentic mixes with short tool calls they lose 4--15\%. The reason is an effect we had not anticipated, admitting the 
+extra work that the unused reservations allow means more requests share the GPU in a fuller pool and both slow every request; 
+freed memory is not free capacity.
 \end{abstract}
 
 \section{Introduction}
@@ -61,14 +61,14 @@ An agent task is a loop that consists of the following steps: build a prompt fro
 run a tool, append the tool output, and repeat. When serving many such tasks on one machine, it naturally raises 
 the issue of memory constraint that single-shot LLM serving does not worry about; each agent keeps context \emph{between} 
 requests, possibly for seconds or minutes while a tool runs. Admitting too much work exhausts memory while admitting 
-too little leaves the GPU idle and context retained across tool calls is useful only if it is reused recently.
+too little leaves the GPU idle and context retained across tool calls is useful only if it is reused soon.
 
 To study this on an edge configuration, we used one RTX 5070 Ti (16\,GB), llama.cpp's \texttt{llama-server} with one
 shared KV pool of 65,536 tokens, and Qwen3-8B. The core question we are answering is how admission and scheduling decisions
-can increase completed agent work while keeping it from overflowing into system memory. Our contributions:
+can increase completed agent work while keeping KV use within the fixed memory budget. Our contributions:
 \begin{itemize}
 \item \textbf{A reproducible baseline and measurement study (FIFO, fixed $K$)} over seven experiments and seven workload
-mixes, two calibrated on public agent traces that identify the dominant bottleneck (Sec.~\ref{sec:phase1}).
+mixes, two calibrated on public agent traces. This part identified the dominant bottleneck (Sec.~\ref{sec:phase1}).
 \item \textbf{Two policies} derived from the previous part's measurements and a combination (Sec.~\ref{sec:design}), implemented
 behind the scheduler's policy interface with no change to the runner or logging.
 \item \textbf{An evaluation} on held-out seeds against FIFO at the best fixed $K$ per workload and against two fixed
@@ -79,7 +79,7 @@ cache policies, under closed-loop and Poisson arrivals, including cases where th
 \textbf{KV memory management.} vLLM's PagedAttention~\cite{vllm} removes KV fragmentation and makes memory
 allocation per block; Orca~\cite{orca} introduced iteration-level batching; Sarathi-Serve~\cite{sarathi}
 chunks prefills so they stall decodes less. llama.cpp offers a single unified KV pool shared by all slots
-(\texttt{-kvu}) but exposes no per-slot occupancy, so our runner tracks KV itself.
+(\texttt{-kvu}) but exposes no per-slot occupancy so our runner tracks KV itself.
 
 \textbf{Agents and tool calls.} InferCept~\cite{infercept} chooses to preserve, discard, or swap a request's KV
 while it is intercepted by a tool. Continuum~\cite{continuum} keeps multi-turn agents' KV for a time-to-live
@@ -95,8 +95,8 @@ is 2-competitive~\cite{skirental}; P2's TTL follows this rule.
 \section{Baseline and Phase 1 Findings}\label{sec:phase1}
 \subsection{Stack and baseline}
 \textbf{Stack.} llama.cpp b11721 (commit \texttt{ff5a23376}), Qwen3-8B Q4\_K\_M, fp16 KV (144\,KiB/token),
-flash attention, all layers on the GPU, host-memory fallback disabled. Desktop: Ryzen 9 7900X, RTX 5070 Ti
-16\,GB, 32\,GB RAM, Windows 11. Model, precision and server flags are fixed across all comparisons.
+flash attention, all layers on the GPU, system-memory fallback disabled. Desktop: Ryzen 9 7900X, RTX 5070 Ti
+16\,GB, 32\,GB DDR5 RAM and running Windows 11. Model, precision and server flags are fixed across all comparisons.
 
 \textbf{Baseline.} A Python asyncio runner with a FIFO admission queue and $K$ slots (server \texttt{-np}$=K$;
 the runner never has more than $K$ requests in flight, so all queueing is measured). Each task is pinned to a
@@ -130,8 +130,7 @@ never match it by accident.
 \textbf{Determinism.} Task $i$ uses its own random stream seeded from (seed, $i$), so adding tasks never changes
 earlier ones; all draws come from uniform floats with distributions implemented in the generator; the same
 YAML and seed give a byte-identical file (a unit test checks this). Seeds 1000--1004 are \emph{dev} (Phase~1
-and all tuning) and 2000--2004 \emph{eval} (Phase~2 results only). Outputs are forced to their planned
-length (\texttt{ignore\_eos}) at temperature 0, so the work done per task is identical across policies.
+and all tuning) and 2000--2004 \emph{eval} (Phase~2 results only).
 
 \begin{table*}[t]
 \centering\small
@@ -156,13 +155,10 @@ agentic Poisson & \multicolumn{4}{c}{same tasks as agentic} & open loop, 0.1 or 
 \textbf{Mixes} (Table~\ref{tab:mixes}). The hand-designed mixes cover what the course asks for: short and
 long contexts, short and long responses, and multi-step tasks with tool delays. The two trace mixes add
 realism by taking each distribution from a published source: context and output lengths are empirical draws
-from Mooncake's production tool-and-agent trace~\cite{mooncake} (23,608 requests; input median 6,346
-tokens, clipped to 256--16,384); step counts (5--12) span Continuum's BFCL and SWE-bench agent runs
-(6.3 and 10.9 turns)~\cite{continuum}; trace\_agentic's tool delay is a lognormal fitted to Continuum's
-SWE-bench tool time (mean 0.93\,s, s.d.\ 3.55\,s), and trace\_agentic\_heavy's to TraceLab's 4,265 coding-agent
-sessions (median 0.3\,s, p90 13.6\,s)~\cite{tracelab}, which also sets the tool-output size (median append
-$\approx$857 tokens). The two trace mixes contain identical tasks and differ only in delays, so their
-difference isolates idle time. Delays are clipped at 60 and 120\,s, and a task whose peak exceeds Qwen3's
+from Mooncake's production tool-and-agent trace~\cite{mooncake}; step counts and trace\_agentic's tool delays
+come from Continuum's SWE-bench and BFCL agent runs~\cite{continuum}; trace\_agentic\_heavy's long-tailed
+delays and the tool-output size come from TraceLab's coding-agent sessions~\cite{tracelab}. The two trace
+mixes contain identical tasks and differ only in delays, so their difference isolates idle time. Delays are clipped at 60 and 120\,s, and a task whose peak exceeds Qwen3's
 native 32k context is redrawn deterministically. The trace files are pinned by hash
 (\texttt{configs/trace\_manifest.json}). For Phase~2, the Poisson variants are derived from agentic by a
 one-line override, so they contain the same tasks with different arrival times.
@@ -196,9 +192,6 @@ pinned slot and its KV sit idle for the whole call. (v) Without the admission ga
 that admits more work must therefore never let the pool overflow.
 
 \section{Design}\label{sec:design}
-Both policies implement the scheduler's \texttt{Policy} interface (admission, slot assignment, ready-queue
-order, placement, and hooks on submit, placement, completion and each dispatch round).
-
 \subsection{P2: idle-KV release with a cost-based TTL}
 After each non-final request of a task, P2 starts a timer. If the task's tool call is still running when the
 timer expires, P2 erases the task's slot and gives the slot up; the task's next request is placed on any free
@@ -276,8 +269,8 @@ P1 with $H{=}1024$ filled the pool and ran slower than FIFO) and before any eval
 configuration of a workload runs the same tasks. Configurations: FIFO pinned at the best fixed $K$ per
 workload chosen on dev in Phase~1 (the tuned baseline); FIFO \emph{any} at the same $K$ (fixed cache policy:
 never retain across tool calls); P2 at the same $K$; P1 and P1+P2 with 16 slots, so memory rather than a fixed
-$K$ bounds concurrency. Workloads: chat, long context, agentic, blend, trace and trace heavy, and the agentic mix under Poisson
-arrivals at 0.1 and 0.25 tasks/s (light and overloaded). 80 runs in total.
+$K$ bounds concurrency. Workloads: the mixes of Table~\ref{tab:mixes} except long\_output, including the
+Poisson variants (light and overloaded). 80 runs in total.
 
 \textbf{Metrics.} Completed and failed tasks; p50/p95 task completion time; tasks/min; peak reserved and
 used KV and peak GPU memory; policy overhead (time in the scheduler's dispatch loop); fairness as the mean
@@ -357,16 +350,14 @@ than a curiosity, turned P1 from a loss into a policy that wins on two workloads
 \texttt{experiments/tune\_select.py} and letting it edit the eval configs removed any temptation to pick
 knobs after seeing eval numbers; running everything unattended overnight from one resumable script
 (\texttt{experiments/phase2\_overnight.sh}, $\approx$11.5\,h for 92 runs) made the matrix feasible.
-\end{itemize}
-
-\section{Limitations}
-One GPU and one model; the AWS cross-check was not run. Two eval seeds per configuration rather than repeated
+\item \textbf{Limitations.} One GPU and one model. Two eval seeds per configuration rather than repeated
 reps. Tool delays are simulated sleeps and outputs have forced lengths, so task quality is not modelled
 (intentionally, for exact accounting). TTL uses the measured single-stream prefill rate rather than the rate
 under load. P1's best headroom was the largest value tried, so its tuning range was too narrow. P1 and P1+P2
 run with 16 slots while the FIFO baseline uses its tuned $K$; this is the intended comparison (memory,
 not $K$, bounds P1) but it mixes the policy with a different slot count. Differences under about 5\% are
 within the spread of the two seeds and should not be read as wins or losses.
+\end{itemize}
 
 \section{Conclusion}
 On a single edge GPU with a shared KV pool, the memory bottleneck for agent serving has two sides: KV that
