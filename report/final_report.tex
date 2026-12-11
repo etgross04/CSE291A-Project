@@ -26,6 +26,9 @@
 \setlength{\floatsep}{6pt}
 \setlength{\dbltextfloatsep}{8pt}
 \pagestyle{plain}
+\raggedbottom   % no stretched vertical gaps to align column bottoms
+\let\origunderscore\_
+\renewcommand{\_}{\origunderscore\allowbreak}   % long identifiers may break after _
 \graphicspath{{figures/}}
 \newcommand{\fillin}[1]{\textcolor{red}{[TBD: #1]}}
 
@@ -95,41 +98,41 @@ is 2-competitive~\cite{skirental}; P2's TTL follows this rule.
 \section{Baseline and Phase 1 Findings}\label{sec:phase1}
 \subsection{Stack and baseline}
 \textbf{Stack.} llama.cpp b11721 (commit \texttt{ff5a23376}), Qwen3-8B Q4\_K\_M, fp16 KV (144\,KiB/token),
-flash attention, all layers on the GPU, system-memory fallback disabled. Desktop: Ryzen 9 7900X, RTX 5070 Ti
+flash attention, all layers on the GPU, system-memory fallback disabled. Computer Desktop Specifications: Ryzen 9 7900X, RTX 5070 Ti
 16\,GB, 32\,GB DDR5 RAM and running Windows 11. Model, precision and server flags are fixed across all comparisons.
 
 \textbf{Baseline.} A Python asyncio runner with a FIFO admission queue and $K$ slots (server \texttt{-np}$=K$;
 the runner never has more than $K$ requests in flight, so all queueing is measured). Each task is pinned to a
 slot, keeping its cached prefix across tool calls, and reserves its declared peak context from the shared
 pool at admission; the head of the queue waits until it fits. A finished task's slot is erased
-(\texttt{/slots/\{id\}?action=erase}) before its reservation is released, so the server never silently purges
-a slot. Requests are exact token arrays with \texttt{temperature 0}, \texttt{ignore\_eos} and fixed
+(\texttt{/slots/\{id\}?action=erase}) before its reservation is released so the server never silently purges
+a slot. Requests are exact token arrays with \texttt{temperature = 0}, \texttt{ignore\_eos} and fixed
 \texttt{n\_predict}; failures are classified and never retried. Every run is checked: completed\,+\,failed
 \,=\,planned, generated\,=\,requested tokens, sent\,=\,intended prompt lengths, cache use\,=\,runner's
 expectation.
 
 \subsection{How the workload is built}
-\textbf{Task model.} A workload is a YAML file (\texttt{configs/workloads/}) with a seed, a task count, an
-arrival process (closed loop with $N$ agents, or Poisson at a given rate), a shared-prefix length, and weighted
+\textbf{Task model.} A workload is a YAML file (\path{configs/workloads/}) with a seed, a task count, an
+arrival process (closed loop with $N$ agents, or Poisson at a given rate), a shared-prefix length and weighted
 task classes. Each class gives distributions for the number of steps, the initial context, the output
-length per step, the tool output appended per step, and the tool delay. The generator
-(\texttt{runner/workload\_gen.py}) draws every one of these in advance and writes \texttt{tasks.jsonl}, so a
+length per step, the tool output appended per step and the tool delay. The generator
+(\path{runner/workload_gen.py}) draws every one of these in advance and writes \texttt{tasks.jsonl} so a
 run never makes a random choice. The agent then executes, for step $j$,
 \[ \mathrm{prompt}_j = \mathrm{prefix} + \mathrm{ctx}_0 + \textstyle\sum_{i<j}(\mathrm{response}_i +
 \mathrm{tool\_out}_i), \]
-sleeps the tool delay, and appends the tool output. The task's peak context, the sum of all of these, is
-known before it starts; it is what the baseline reserves and what P1 replaces.
+sleeps for the simulated tool delay, and appends the tool output. The task's peak context, the sum of all of these, is
+given before it starts. It is what the baseline reserves in phase 1 and what P1 replaces.
 
-\textbf{Exact tokens from a fixed corpus.} Real agent traces publish token counts and timings but not text,
-so the text comes from six public-domain Project Gutenberg books~\cite{gutenberg} (1,674,729 tokens). The corpus
-is tokenized once with the pinned server's tokenizer and cached; a task's context and tool outputs are
+\textbf{Exact tokens from a fixed corpus.} Real agent traces publish token counts and timings but not text datasets.
+So we grab the text from six public-domain Project Gutenberg books~\cite{gutenberg} (1,674,729 tokens). The corpus
+is tokenized once with the pinned server's tokenizer and cached. A task's context and tool outputs are
 (offset, length) slices into that token array, sent to the server as token ids, so every prompt has exactly
-its planned length. The first 8,192 corpus tokens are reserved for the shared prefix, so private contexts
+its planned length. The first 8,192 corpus tokens are reserved for the shared prefix so private contexts
 never match it by accident.
 
 \textbf{Determinism.} Task $i$ uses its own random stream seeded from (seed, $i$), so adding tasks never changes
 earlier ones; all draws come from uniform floats with distributions implemented in the generator; the same
-YAML and seed give a byte-identical file (a unit test checks this). Seeds 1000--1004 are \emph{dev} (Phase~1
+YAML and seed give a byte-identical file. Seeds 1000--1004 are \emph{dev} (Phase~1
 and all tuning) and 2000--2004 \emph{eval} (Phase~2 results only).
 
 \begin{table*}[t]
@@ -152,18 +155,18 @@ agentic Poisson & \multicolumn{4}{c}{same tasks as agentic} & open loop, 0.1 or 
 \label{tab:mixes}
 \end{table*}
 
-\textbf{Mixes} (Table~\ref{tab:mixes}). The hand-designed mixes cover what the course asks for: short and
+\textbf{Mixes} (Table~\ref{tab:mixes} on Page 3). The manually designed mixes cover a wide range: short and
 long contexts, short and long responses, and multi-step tasks with tool delays. The two trace mixes add
 realism by taking each distribution from a published source: context and output lengths are empirical draws
 from Mooncake's production tool-and-agent trace~\cite{mooncake}; step counts and trace\_agentic's tool delays
 come from Continuum's SWE-bench and BFCL agent runs~\cite{continuum}; trace\_agentic\_heavy's long-tailed
 delays and the tool-output size come from TraceLab's coding-agent sessions~\cite{tracelab}. The two trace
-mixes contain identical tasks and differ only in delays, so their difference isolates idle time. Delays are clipped at 60 and 120\,s, and a task whose peak exceeds Qwen3's
+mixes contain identical tasks and differ only in delay values, so their difference isolates idle time. Delays are clipped at 60 and 120\,s, and a task whose peak exceeds Qwen3's
 native 32k context is redrawn deterministically. The trace files are pinned by hash
-(\texttt{configs/trace\_manifest.json}). For Phase~2, the Poisson variants are derived from agentic by a
+(\path{configs/trace_manifest.json}). For Phase~2, the Poisson variants are derived from agentic by a
 one-line override, so they contain the same tasks with different arrival times.
 
-\textbf{Experiments.} Phase 1 ran seven experiments (171 runs, all valid), each piloted before the full grid:
+\textbf{Experiments.} Phase 1 ran seven experiments (171 runs no failures), each piloted before the full grid:
 E1 calibration (prompt 256--16k $\times$ output 32--512, $K{=}1$; the cost model); E2 $K\in\{1,\dots,16\}$
 $\times$ six mixes (best fixed $K$); E3 context growth over 8 steps; E4 tool delay 0--15\,s $\times$ pinned vs.\
 any; E5 shared prefix $\times$ prompt cache $\times$ erase; E6 pool size 16k--64k $\times$ admission gate; and E7,
@@ -172,18 +175,18 @@ a microbenchmark added after E2 to separate idle KV from batching as the cause o
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{phase1_findings.pdf}
-\caption{Phase 1 measurements that motivate the policies. (a) E7: decode cost of one active request rises
-linearly with idle KV held by other slots in the shared pool, but not with a static per-slot split.
-(b) E4: retaining KV across tool calls (pinned) wins for short calls and loses beyond $\approx$4\,s.
-(c) FIFO with peak reservations on the trace mix ($K{=}16$): reservations hit the pool while the KV
-actually held averages 36\% less.}
+\caption{Phase 1 results motivated the direction of the policy development. (a) E7: decode cost of one active request rises
+linearly with idle KV held by other slots in the shared pool, but not when using static per-slot KV cache split interestingly.
+(b) E4: retaining KV across tool calls (pinned) wins for short calls and loses when greater than $\approx$4\,s.
+(c) FIFO with peak reservations on the trace mix ($K{=}16$). While booked memory reservations repeatedly hit the pool, 
+the actual KV cache held in slots averaged 36\% less. The gap is the memory booked that is not being used.}
 \label{fig:phase1}
 \end{figure*}
 
 \subsection{Findings}
-Fig.~\ref{fig:phase1} summarizes the three results that motivate Phase~2. (i) The best fixed $K$ ranges from 16 (chat, long\_output) to 1 (long\_context, which loses
+Fig.~\ref{fig:phase1} on Page 3 best summarize the three results that motivate Phase~2. (i) The best fixed $K$ ranges from 16 (chat, long\_output) to 1 (long\_context, which loses
 throughput with concurrency as decodes stall behind long prefills). (ii) With 48k idle tokens in other slots,
-an active request decodes 2.2$\times$ and prefills 4.3$\times$ slower; a static per-slot split stays flat.
+an active request decodes 2.2$\times$ and prefills 4.3$\times$ slower; while a static KV cache per-slot split stays shows no slowdowns.
 (iii) On the trace mix at $K=16$, 56k tokens are reserved but only 36k used; at most 4 slots are ever busy,
 so throughput stops improving at $K=2$. (iv) Pinning beats any-slot placement by 1.7$\times$ when tool calls
 are instant (it recomputes 114k instead of 431k prompt tokens) but loses by 1.8$\times$ at 15\,s, because a
@@ -200,8 +203,8 @@ slot and recomputes its prompt. The TTL is
 where $C$ is the number of tokens in the task's KV and $R_{\mathrm{prefill}}\approx5{,}500$\,tok/s is the
 measured prefill rate (E1): a task waits $\beta$ times as long as recomputing its context would take
 (ski rental with $\beta{=}1$). P2 never reads the pre-generated tool delay. Because slots are released,
-admission is bounded by the pool alone, so more than $K$ tasks can overlap their tool calls; a task claims a
-slot when its request is placed on an unowned one. P2 keeps the baseline's peak reservations, so it cannot
+admission is bounded by the pool alone. So, more than $K$ tasks can overlap their tool calls; a task claims a
+slot when its request is placed in an unowned one. P2 keeps the baseline's peak reservations, so it cannot
 overflow the pool.
 
 \subsection{P1: usage-based reservation}
@@ -216,7 +219,7 @@ task's KV never exceeds its reservation and KV is erased before reservations shr
 overflow. \textbf{P1+P2} combines both: a TTL release also returns the task's reservation to the pool.
 
 \subsection{Implementation}
-The policies are \texttt{runner/policies.py} (184 lines); the scheduler gained three no-op hooks
+The policies are \path{runner/policies.py} (184 lines); the scheduler gained three no-op hooks
 (\texttt{on\_submit}, \texttt{on\_place}, \texttt{after\_pump}) and two helpers (\texttt{set\_reservation}, \texttt{release\_task\_kv}). Eight new tests run the policies against a
 fake server that asserts the KV pool is never overcommitted and that every request's cached prefix matches
 the runner's bookkeeping. These tests caught a race in which a task finished while its slot erase was still
@@ -258,8 +261,8 @@ headroom $H$; dotted lines mark the values chosen by the fixed rule.}
 \end{figure*}
 
 \section{Evaluation}\label{sec:eval}
-\textbf{Method.} Knobs were tuned on \emph{dev} seed 1000 only, with a selection rule fixed before any
-evaluation run: $\beta\in\{2,8,32\}$ on agentic and trace-heavy (P2), $H\in\{1024,16384,32768\}$ on
+\textbf{Method.} Knobs were tuned on \emph{dev} seed 1000 only, with a fixed selection rule before any
+evaluation runs started: $\beta\in\{2,8,32\}$ on agentic and trace-heavy (P2), $H\in\{1024,16384,32768\}$ on
 trace and agentic (P1), maximizing the geometric-mean throughput with no failed task (ties within 2\%: lower p95 for
 $\beta$, larger $H$). The grids were widened after dev pilots (P2 at $\beta{=}2$ released too eagerly;
 P1 with $H{=}1024$ filled the pool and ran slower than FIFO) and before any eval run. Chosen: $\beta=8$
@@ -268,9 +271,9 @@ P1 with $H{=}1024$ filled the pool and ran slower than FIFO) and before any eval
 \emph{eval} seeds 2000 and 2001 (one run each; the two seeds show run-to-run and workload variability). Every
 configuration of a workload runs the same tasks. Configurations: FIFO pinned at the best fixed $K$ per
 workload chosen on dev in Phase~1 (the tuned baseline); FIFO \emph{any} at the same $K$ (fixed cache policy:
-never retain across tool calls); P2 at the same $K$; P1 and P1+P2 with 16 slots, so memory rather than a fixed
+never retain across tool calls); P2 at the same $K$; P1 and P1+P2 with 16 slots, so, it is actually memory rather than a fixed
 $K$ bounds concurrency. Workloads: the mixes of Table~\ref{tab:mixes} except long\_output, including the
-Poisson variants (light and overloaded). 80 runs in total.
+Poisson variants (light and overloaded). A total of 80 runs.
 
 \textbf{Metrics.} Completed and failed tasks; p50/p95 task completion time; tasks/min; peak reserved and
 used KV and peak GPU memory; policy overhead (time in the scheduler's dispatch loop); fairness as the mean
@@ -282,13 +285,13 @@ and the server never purges a slot or overflows the pool. The fixed never-retain
 the clear loser on multi-step mixes (0.52--0.58$\times$ on agentic and trace, p95 up to 2.6$\times$): it
 recomputes 2.3--5$\times$ more prompt tokens. Against the tuned FIFO best-$K$ the picture is mixed.
 
-\textbf{Where the policies help: long idle periods.} On trace heavy (41\,s of long-tailed tool time per task on average), FIFO
+\textbf{Where the policies actually helped: minimizing long idle periods.} On trace heavy (41\,s of long-tailed tool time per task on average), FIFO
 at $K{=}2$ keeps on average only 0.74 of its 2 slots busy: a pinned slot and its KV wait out each tool call.
 P2 releases 25 idle contexts per run, lets other tasks use the slot (2.9 vs.\ 1.9 tasks in progress) and
 holds less KV on average (19.2k vs.\ 23.5k tokens), at the cost of 45\% more recomputed prompt tokens. Net:
 1.18$\times$ throughput (1.15--1.22 across seeds) and 21\% lower p95. P1 reaches the same throughput a
 different way: with 16 slots and usage-based reservations it runs 3.3 tasks at once. The two together give
-1.20$\times$, barely more than either alone, because both attack the same idle slot.
+1.20$\times$, a tiny bit more than either policy alone as both attack the same idle slot.
 
 \textbf{P1 helps when peak reservations are the limit.} On blend, FIFO at $K{=}4$ holds 15k tokens of KV on
 average while reserving 23k; P1 at 16 slots keeps 6.5 slots busy and completes 1.13$\times$ the tasks
@@ -296,7 +299,7 @@ average while reserving 23k; P1 at 16 slots keeps 6.5 slots busy and completes 1
 the mean unused reservation falls from 38\% (FIFO) to 4\%, on trace from 35\% to 3\% (Fig.~\ref{fig:mech}a).
 
 \textbf{Where they do not help.} \emph{chat} (single step, nothing to retain or grow) and \emph{Poisson 0.1/s}
-(the light load never fills the pool) are within $\pm$2\%. On \emph{long context} the best $K$ is 1: P2
+(the light load never substantially fills the pool) are within $\pm$2\%. On \emph{long context} the best $K$ is 1: P2
 never fires and P1 runs $\approx$2.7 long prompts at once, which E2 already showed is slower (0.94$\times$;
 P1+P2 0.87$\times$). On \emph{agentic} and \emph{Poisson 0.25/s} (median tool call 2\,s, $K{=}8$ already
 hand-tuned) the policies lose: P2's TTL (2--12\,s at $\beta{=}8$ as contexts grow) expires on the tail of the tool-delay
@@ -311,72 +314,71 @@ reservations leave unused is not free capacity: using it means more requests sha
 pool, both of which slow every request, and a fixed $K$ tuned per workload already balances that cost.
 
 \textbf{Fairness.} We compare the mean completion time of the largest quartile of tasks (by peak context)
-to the smallest. Where the policies help, large tasks are not delayed: on trace heavy they finish 3--32\% sooner
+to the smallest. Where the policies helped most was on not delaying large tasks: on trace heavy they finish 3--32\% sooner
 under every policy and seed, and on blend P1 and P1+P2 finish them 10--18\% sooner. P1 raises the large/small ratio on blend (1.53
 to 2.00) because small tasks gain more (31.5$\to$19.0\,s on seed 2000) than large ones (60.2$\to$51.2\,s).
 Every task completed under P1's ready-steps-first and oldest-task-first rules; its deadlock breaker
 fired only on trace heavy (at most 8 evictions in a run).
 
 \textbf{Overhead and memory.} Time spent in the policy's dispatch loop is at most 21\,ms per run
-($\le$0.012\% of run time). Peak GPU memory is the same for every configuration (13.7--13.8\,GiB above
+($\le$0.012\% of run time). Peak VRAM, GPU memory, usage is the same for every configuration (13.7--13.8\,GiB above
 the pre-launch baseline) because llama.cpp allocates the whole KV pool at startup; the policies change how
 the pool is used, not its size, and none ever exceeded it.
 
-\section{Experience and Lessons}
+\section{Experience, Observations and Lessons}
 \begin{itemize}
-\item \textbf{The memory model had to be redone.} We started with llama.cpp's static per-slot split
-(\texttt{-c}/$K$ per slot); with the TA we moved to one shared pool, which made the budget meaningful but
-exposed two undocumented behaviours we found with probes: the server silently purges idle slots when it
-needs space, and an overflow with all slots busy fails every in-flight request.
-\item \textbf{The runtime hides what we needed.} \texttt{/slots} and \texttt{/metrics} expose no KV occupancy,
+\item \textbf{Initially had to redo memory model.} We started using llama.cpp's static per-slot split
+(\texttt{-c}/$K$ per slot) but moved forward to using one unified pool which made the budget meaningful but
+exposed two unexpected behaviours found with initial testing: the server silently purges idle slots when it
+needs space and an overflow with all slots busy fails every in-flight request which might be settings, machine or version specific.
+\item \textbf{The runtime hid what we needed to see.} \texttt{/slots} and \texttt{/metrics} expose no KV occupancy,
 so the runner reconstructs it from token counts and logs the cache hit it expects for each request; the
-validity check compares that with the server's reported cache hit, which is how we know no slot was purged.
-\item \textbf{Trace realism has limits.} Rebuilding agent sessions from Mooncake's prefix hashes did not
-work (46\% of requests share one template block; the median gap between chained requests is 114\,s), so the
+validity check compares that with the server's reported cache hit which is how we know no slot was purged.
+\item \textbf{Trace realism has limits.} When trying to rebuild agent sessions from Mooncake's prefix hashes, it did not
+work (46\% of requests share one template block; the median gap between chained requests is 114\,s). So the
 trace mixes combine marginal distributions from three systems.
-\item \textbf{Time budget shaped the design.} The full Phase~1 grid would have taken $\approx$14.5\,h; we
-capped tasks per run at low $K$, cut reps for characterization experiments, and added a steady-window
+\item \textbf{Time and compute limitations shaped the design heavily.} The full Phase~1 grid would have taken $\approx$14.5\,h each time. We
+capped tasks per run at low $K$, cut reps for characterization experiments and added a steady-window
 throughput metric so that short and long runs compare fairly.
 \item \textbf{Concurrency bugs only showed up in tests with a strict fake.} The early-release race
 (Sec.~\ref{sec:design}) never appeared in live pilots; it surfaced only when the fake server asserted the
 pool bound on every dispatch. Asserting invariants in the fake was worth more than more pilot runs.
-\item \textbf{What did not work: assuming unused memory is free.} We designed P1 around the 36\% of reserved
-KV that FIFO never used. The first P1 pilot (headroom 1,024) closed that gap almost completely (65.5k
+\item \textbf{What did not work, assuming unused memory is free.} We designed P1 around the results from Phase 1 findings that FIFO 
+never used 36\%\ of the KV reserved. The first P1 pilot (headroom 1,024) closed that gap almost completely (65.5k
 reserved, 65.3k held) and ran 23\% \emph{slower} than FIFO on the same tasks: it ran more requests at once
-(4.4 vs.\ 3.0 busy slots) in a fuller pool, and both slow every request (Figs.~\ref{fig:phase1}a,
-\ref{fig:mech}b). Making the headroom a tuned knob, and reading E7 as a cost rather
-than a curiosity, turned P1 from a loss into a policy that wins on two workloads.
-\item \textbf{What worked: fixing the selection rule before evaluating.} Writing the tuning rule into
-\texttt{experiments/tune\_select.py} and letting it edit the eval configs removed any temptation to pick
-knobs after seeing eval numbers; running everything unattended overnight from one resumable script
-(\texttt{experiments/phase2\_overnight.sh}, $\approx$11.5\,h for 92 runs) made the matrix feasible.
-\item \textbf{Limitations.} One GPU and one model. Two eval seeds per configuration rather than repeated
-reps. Tool delays are simulated sleeps and outputs have forced lengths, so task quality is not modelled
-(intentionally, for exact accounting). TTL uses the measured single-stream prefill rate rather than the rate
-under load. P1's best headroom was the largest value tried, so its tuning range was too narrow. P1 and P1+P2
-run with 16 slots while the FIFO baseline uses its tuned $K$; this is the intended comparison (memory,
+(4.4 vs.\ 3.0 busy slots) in a fuller pool and both slow every request (Figs.~\ref{fig:phase1}a,
+\ref{fig:mech}b). By making the headroom a tuned knob and reading E7 as a cost rather
+than a curiosity, it turned P1 from a loss into a policy that wins on two workloads.
+\item \textbf{What worked, fixing the selection rule before evaluating.} Writing the tuning rule into
+\path{experiments/tune_select.py} and letting it edit the eval configs removed any temptation to pick
+knobs after seeing eval numbers and running everything unattended overnight from one resumable script
+(\path{experiments/phase2_overnight.sh}, $\approx$11.5\,h for 92 runs) made the matrix feasible.
+\item \textbf{Limitations.} We were only able to thoroughly test one GPU and one model combination along with two eval seeds per configuration rather than repeated
+reps. The tool delays were simulated sleeps and outputs have forced lengths so task quality is not modelled
+(intentionally for exact accounting). TTL uses the measured single-stream prefill rate rather than the rate
+under load. P1's best headroom was the largest value tried so its tuning range was too narrow. P1 and P1+P2
+run with 16 slots while the FIFO baseline uses its tuned $K$. This was the intended comparison (memory,
 not $K$, bounds P1) but it mixes the policy with a different slot count. Differences under about 5\% are
 within the spread of the two seeds and should not be read as wins or losses.
 \end{itemize}
 
 \section{Conclusion}
-On a single edge GPU with a shared KV pool, the memory bottleneck for agent serving has two sides: KV that
-idle agents hold blocks slots and slows everyone, and KV that peak reservations hold back limits admission.
+On a single consumer-level GPU with a shared KV pool, the memory bottleneck for agent serving had two primary causes: KV that
+idle agents hold blocks slots and slows all processes down and KV that peak reservations hold back limits admission of new tasks.
 Releasing idle KV with a cost-based TTL (P2) and reserving by actual use (P1) both address it safely, with
 no overflow and negligible overhead, and both pay off where idle periods are long and contexts large (up to
-1.20$\times$ throughput, $-$21\% p95). But a fixed concurrency tuned per workload is a strong baseline:
-because every extra running request and every token in the shared pool slows decoding, filling memory is
-not free, and on short-tool-call
-agentic mixes the tuned FIFO stays ahead. A practical server would therefore keep a tuned $K$ as its
-default and switch on idle release when tool calls run long, which the TTL rule already detects online.
+1.20$\times$ throughput, $-$21\% p95). But, a fixed concurrency tuned per workload is a strong baseline because 
+every extra running request and every token in the shared pool slows decoding; filling memory is
+not free. On short-tool-call agentic mixes, the tuned FIFO stays ahead. In a real-world business setting, each server would keep a tuned $K$ as its
+default and switch on idle release when tool calls run long which the TTL rule already detects online.
 
 \textbf{Reproducibility.} Code, configs, workload definitions, per-run and per-configuration metrics, and
 instructions: \url{https://github.com/etgross04/CSE291A-Project}. Raw logs of all runs (per request, per task,
-200\,ms system samples, manifests, server logs): \texttt{cse291a\_raw\_logs.zip} under the repository's
+200\,ms system samples, manifests, server logs): \path{cse291a_raw_logs.zip} under the repository's
 Releases. Phase~2: \texttt{bash experiments/phase2\_overnight.sh}, then \texttt{python -m analysis.phase2}.
 
 \clearpage
-{\small
+{\small\raggedright
 \begin{thebibliography}{9}\setlength{\itemsep}{0pt}
 \bibitem{vllm} W.~Kwon et al. Efficient Memory Management for Large Language Model Serving with
 PagedAttention. SOSP 2023.
